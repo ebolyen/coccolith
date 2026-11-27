@@ -1,0 +1,462 @@
+# Coccolith: it's not even really a shell
+
+`coccolith` is a very simple templating language for argument vectors (`argv`).
+
+Python makes manipulating complex data structures easy and convenient, but the price of this convenience comes due when we call `subprocess.run`: lists, dictionaries, optional values and boolean flags all need to be translated into command-line arguments.
+
+We could use a templating language like Jinja2, Cheetah, or even `str.format`, but these produce strings rather than argument vectors. Most command-line arguments follow a small number of predictable structural patterns, suggesting that a concise and readable shorthand should exist.
+
+`coccolith` provides one such shorthand. It takes advantage of the lexical conventions of a shell and the structural conventions of Python.
+
+
+## Example
+<table>
+<tr>
+<th colspan="2">Structured arguments in Python</th>
+</tr>
+<tr>
+
+<td colspan="2">
+
+```python
+from coccolith import command
+
+image = "python:3.12-slim"
+platform = "linux/amd64"
+volumes = [
+    "/data/input:/input:ro",
+    "/data/output:/output",
+]
+environment = [
+    "THREADS=8",
+    "PYTHONUNBUFFERED=1",
+]
+options = {
+    "name": "analysis",
+    "workdir": "/output",
+}
+rm = True
+```
+
+</td>
+</tr>
+
+<tr>
+<th>coccolith</th>
+<th>Python list</th>
+</tr>
+<tr>
+<td>
+
+```python
+argv = command.compile("""
+docker run
+    --??rm
+    --**options
+    --volume=*volumes
+    --env=*environment
+    --&platform
+    $image
+    python --version
+""").argv(locals())
+```
+
+</td>
+<td>
+
+```python
+argv = [
+    "docker", "run",
+    *(["--rm"] if rm else []),
+    *(arg for k, v in options.items() for arg in (f"--{k}", str(v))),
+    *(f"--volume={v}" for v in volumes),
+    *(f"--env={e}" for e in environment),
+    '--platform', platform,
+    image,
+    "python", "--version",
+]
+```
+
+</td>
+</tr>
+
+<tr>
+<th colspan="2">Expected argv</th>
+</tr>
+<tr>
+<td colspan="2">
+
+
+```python
+[
+    'docker', 'run',
+    '--rm',
+    '--name', 'analysis', '--workdir', '/output',
+    '--volume=/data/input:/input:ro', '--volume=/data/output:/output',
+    '--env=THREADS=8', '--env=PYTHONUNBUFFERED=1',
+    '--platform', 'linux/amd64',
+    'python:3.12-slim', 
+    'python', '--version'
+]
+ ```
+
+ </td>
+</tr>
+</table>
+
+# How it works
+
+`coccolith` follows three rules:
+
+1. Separate logical tokens by whitespace, respecting shell-style quoting and escaping.
+2. Interpret each token as either a literal argument or an expansion of the form:
+
+   ```
+   <prefix><operator><predicate><varname><suffix>
+   ```
+
+   The prefix, operator, predicate and suffix are optional, but an expansion must contain at least an operator or a predicate.
+
+3. Resolve the variable from the Python namespace, evaluate the predicate and expand the value according to the operator.
+
+   - For positional expansions, the prefix and suffix are applied to each value.
+   - For named expansions, the prefix is applied to the key and the suffix to the value.
+   - For name-only expansions, the prefix and suffix are applied to the name.
+
+That's the full mental model you will need.
+
+We find that there are some useful prefixes, including, but not limited to:
+-  `--`
+-  `./`
+-  `--param=`
+
+As well as suffixes (with similar terms and conditions):
+- `/`
+- `.txt`
+- `/Untitled(1)_final.zip`.
+
+
+## Operators
+
+There are only 4 operators in `coccolith`:
+
+|                | **Singular** | **Plural** |
+|----------------|--------------|------------|
+| **Positional** | `$`          | `*`        |
+| **Named**      | `&`          | `**`       |
+
+### `$` — Scalar
+
+Produce a single argument from a Python value. Use `--threads=$threads`
+to put the option and its value in one argument.
+
+```python
+input = "my_dir"
+output = "backup"
+
+command.compile("rsync $input/ $output/").argv(locals())
+# ['rsync', 'my_dir/', 'backup/']
+```
+
+### `&` — Binding
+
+Produce two arguments, one for the name and one for the value.
+
+```python
+input = "my complicated data"
+
+command.compile("process --&input").argv(locals())
+# ['process', '--input', 'my complicated data']
+```
+
+### `*` — Sequence
+
+Produce one argument for each element of an iterable.
+
+```python
+args = ["file1.txt", "file2.txt", "directory1/"]
+
+command.compile("git add *args").argv(locals())
+# ['git', 'add', 'file1.txt', 'file2.txt', 'directory1/']
+```
+
+### `**` — Mapping
+
+Produce a name-value pair for each item in a mapping.
+
+```python
+kwargs = {
+    "threads": 2,
+    "input": "a.txt",
+    "output": "result.bin",
+    "include": "./lib",
+}
+
+command.compile("fancy-tool --**kwargs").argv(locals())
+# ['fancy-tool', '--threads', '2', '--input', 'a.txt',
+#  '--output', 'result.bin', '--include', './lib']
+```
+
+
+## Predicates
+
+Predicates conditionally permit expansion based on the value of a variable.
+If the predicate is not satisfied, the token produces no arguments.
+
+| Predicate | Condition           | Meaning |
+|-----------|---------------------|---------|
+| `?`       | `value is not None` | Exists  |
+| `??`      | `bool(value)`       | Truthy  |
+| `?!`      | `not bool(value)`   | Falsy   |
+
+Predicates can be combined with any expansion operator:
+
+- `--&?threads`: provide `--threads <val>`  if `threads` is not `None`.
+- `$??message`: provide the message if it is nonempty.
+- `*?files`: expand a collection of files if it is not `None`.
+- `--**?options`: expand a mapping if it is not `None`.
+
+When used without an expansion operator, predicates produce the variable
+name itself, with any prefix and suffix applied. This is particularly
+useful for boolean flags.
+
+```python
+verbose = True
+keep = False
+threads = None
+
+command.compile("""
+    program --??verbose --no-?!keep --&?threads
+""").argv(locals())
+
+# ['program', '--verbose', '--no-keep']
+```
+whereas
+```python
+verbose = False
+keep = True
+threads = 0
+
+command.compile("""
+    program --??verbose --no-?!keep --&?threads
+""").argv(locals())
+
+# ['program', '--threads', '0']
+```
+
+
+Values such as `0`, `False`, and `""` are preserved by
+`?` but omitted by `??`.
+
+
+
+### Big Table
+| Expansion | Unconditional | Exists  | Truthy | Falsy  |
+|-----------|---------------|---------|--------|--------|
+| String    | `<literal>`   | `?`     | `??`   | `?!`   |
+| Scalar    | `$`           | `$?`    | `$??`  | `$?!`  |
+| Binding   | `&`           | `&?`    | `&??`  | `&?!`  |
+| Sequence  | `*`           | `*?`    | `*??`  | `*?!`  |
+| Mapping   | `**`          | `**?`   | `**??` | `**?!` |
+
+## Variable names
+
+Variable names are read greedily until a non-identifier character
+is encountered. For example, `$sample.txt` resolves `sample`,
+whereas `$sample_sorted.txt` resolves `sample_sorted`.
+
+Parentheses can be used to explicitly delimit a variable name:
+
+```python
+sample = "sample01"
+
+command.compile("process $(sample)_sorted.bam").argv(locals())
+# ['process', 'sample01_sorted.bam']
+```
+
+Parenthesized names also allow hyphens. These are converted to
+underscores for namespace lookup, while the original name is
+preserved in the resulting argument.
+
+```python
+minimum_hit_groups = 3
+use_names = True
+
+command.compile("""
+    kraken2 --&(minimum-hit-groups) --??(use-names)
+""").argv(locals())
+
+# ['kraken2', '--minimum-hit-groups', '3', '--use-names']
+```
+
+This is particularly useful for bridging Python's `snake_case`
+and the `kebab-case` convention used by many command-line tools.
+
+
+## Prepared commands
+
+Commands can be compiled independently of their execution.
+A compiled command contains the structure of the template,
+but does not hold any of its values.
+
+```python
+from coccolith import command
+
+cmd = command.compile("""
+    samtools sort -@ $threads
+    -o $output.bam $input.bam
+""")
+```
+
+The same command can be resolved repeatedly against different
+namespaces, without recompiling the template.
+
+```python
+namespace = {
+    "threads": 8,
+    "input": "sample",
+    "output": "sample.sorted",
+}
+
+cmd.argv(namespace)
+# ['samtools', 'sort', '-@', '8',
+#  '-o', 'sample.sorted.bam', 'sample.bam']
+```
+
+A compiled command exposes its parsed `command.Token` objects through
+`cmd.sequence` and its variable dependencies through `cmd.variables`.
+
+```python
+cmd.variables
+# frozenset({'threads', 'input', 'output'})
+```
+
+For debugging, logging, or manually executing a command in
+a POSIX shell, a shell-compatible representation is available:
+
+```python
+cmd.shell(namespace)
+# 'samtools sort -@ 8 -o sample.sorted.bam sample.bam'
+```
+
+`argv()` and `shell()` do not execute the command.
+
+
+## Running commands
+
+`command.run()` accepts a template or a prepared command and executes
+the resulting argument list with `subprocess.run()`. It returns a
+`subprocess.CompletedProcess` with standard output and standard error
+captured as text. A nonzero exit status raises `subprocess.CalledProcessError`.
+
+By default, `command.run()` resolves variables from the caller's
+local and global namespaces, with local variables taking precedence.
+
+```python
+threads = 8
+
+def sort_sample(input, output):
+    return command.run("""
+        samtools sort -@ $threads -o $output $input
+    """)
+```
+
+You can also supply the namespace explicitly. Pass `friendly=False` to
+skip the executable check and the message that prints the arguments.
+
+```python
+import sys
+
+result = command.run(
+    '$python -c "print(2 + 2)"',
+    namespace={"python": sys.executable},
+    friendly=False,
+)
+print(result.stdout, end="")
+# 4
+```
+
+An undefined variable is an error, even when a predicate is used.
+An optional variable should be explicitly assigned `None`.
+
+For full control over subprocess options, pass `cmd.argv(namespace)`
+directly to `subprocess.run()`.
+
+
+## Dereferencing
+
+By default, values are converted into arguments using `str()`.
+For many Python objects, this is all that is needed.
+
+Sometimes an object represents something that has a more useful
+command-line representation than its string representation.
+A custom dereference function can be supplied for such cases.
+
+```python
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass
+class CustomFile:
+    path: Path
+    checksum: str
+
+def dereference(value):
+    if isinstance(value, CustomFile):
+        return str(value.path)
+    return str(value)
+```
+
+```python
+reference = CustomFile(
+    path=Path("reference.fasta"),
+    checksum="...",
+)
+
+command.compile("samtools faidx $reference").argv(
+    {"reference": reference},
+    dereference=dereference,
+)
+
+# ['samtools', 'faidx', 'reference.fasta']
+```
+
+Dereferencing is applied to individual values after predicate
+evaluation and collection unpacking, but before prefix and suffix
+composition.
+
+The dereference function does not need to know anything about
+the template language.
+
+
+## Limitations
+
+`coccolith` is a templating language for argument vectors,
+not a shell or a general-purpose programming language.
+
+It does not provide:
+
+- Pipes or redirection.
+- Globbing, environment, or home directory expansion.
+- Arbitrary expressions
+- Loops or control flow within templates.
+- Recursive expansion.
+- Multiple variable references within a single template token.
+
+Shell-style quoting and escaping are used for tokenization only.
+Quoting does not suppress `coccolith` expansion.
+
+Values supplied through a namespace are never parsed again.
+This means that whitespace, quotes and reserved characters
+can safely be supplied as ordinary Python values.
+
+```python
+command.compile("grep -E $pattern $file").argv(
+    {"pattern": "foo|bar$", "file": "example.txt"}
+)
+```
+
+Where more complicated argument construction is required,
+Python itself is generally the most convenient solution.
+
+And, of course, `subprocess.run()` still exists.
