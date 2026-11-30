@@ -12,13 +12,65 @@ from itertools import chain
 __all__ = ["command"]
 
 
+_QUOTED_OR_ESCAPED = re.compile(
+    r"""
+    \\.
+    | '[^']*(?:'|\Z)
+    | "(?:[^"\\]|\\.)*(?:"|\\?\Z)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+
+
+def _template_parts(template):
+    """Yield (text, grouped) spans for shlex to tokenize."""
+    if not isinstance(template, str) or "(" not in template:
+        yield template, False
+        return
+
+    # Hide quoted or escaped syntax while preserving offsets into the template.
+    masked = _QUOTED_OR_ESCAPED.sub(lambda span: "x" * len(span[0]), template)
+    whitespace = " \t\r\n"
+    start = depth = 0
+    for parenthesis in re.finditer(r"[()]", masked):
+        index = parenthesis.start()
+        if parenthesis[0] == "(":
+            if index == start or masked[index - 1] in whitespace:
+                if depth:
+                    raise ValueError("Nested map groups are not supported.")
+                yield template[start:index], False
+                start = index + 1
+                depth = 1
+            elif depth:
+                depth += 1
+        elif depth:
+            depth -= 1
+            if not depth:
+                end = parenthesis.end()
+                if end < len(template) and template[end] not in whitespace:
+                    raise ValueError("A map group must end at an argument boundary.")
+                yield template[start:index], True
+                start = end
+
+    if depth:
+        raise ValueError("Unclosed map group.")
+    yield template[start:], False
+
+
 @dataclass(frozen=True)
 class command:
-    sequence: tuple["command.Token", ...]
+    sequence: tuple["command.Token | command.Group", ...]
 
     @classmethod
     def compile(cls, command):
-        return cls(tuple(cls.Token.from_token(token) for token in shlex.split(command)))
+        sequence = []
+        for text, grouped in _template_parts(command):
+            tokens = tuple(cls.Token.from_token(word) for word in shlex.split(text))
+            if grouped:
+                sequence.append(cls.Group.from_tokens(tokens))
+            else:
+                sequence.extend(tokens)
+        return cls(tuple(sequence))
 
     @classmethod
     def run(cls, command, *, namespace=None, dereference=str, friendly=True):
@@ -47,7 +99,13 @@ class command:
 
     @property
     def variables(self):
-        return frozenset(token.lookup for token in self.sequence if token.varname)
+        variables = set()
+        for token in self.sequence:
+            if isinstance(token, self.Group):
+                token = token.expansion
+            if token.varname:
+                variables.add(token.lookup)
+        return frozenset(variables)
 
     def __iter__(self):
         return iter(self.sequence)
@@ -78,11 +136,15 @@ class command:
         varname: str
         suffix: str
         literal: str
+        delimiter: str = ""
 
         _COMPILER = re.compile(r"""
             (?P<prefix>[^&*$?!]*)
             (?=[&*$?])
-            (?P<operator>\*\*|[&*$])?
+            (?:
+                (?P<named_operator>\*\*|&)(?P<delimiter>[=:,/+])?
+                | (?P<operator>[*$])
+            )?
             (?P<predicate>\?[?!]?)?
             (?P<varname>\([^\s()]+\)|[a-zA-Z_]\w*)
             (?P<suffix>[^&*$?!]*)
@@ -92,10 +154,12 @@ class command:
 
         @classmethod
         def from_token(cls, token):
-            match = command.Token._COMPILER.fullmatch(token)
+            match = cls._COMPILER.fullmatch(token)
             if match is None:
                 raise ValueError(f"Invalid token: {token!r}")
-            return cls(**match.groupdict(default=""))
+            fields = match.groupdict(default="")
+            fields["operator"] = fields.pop("named_operator") or fields["operator"]
+            return cls(**fields)
 
         @property
         def key(self):
@@ -109,7 +173,7 @@ class command:
             if not self.varname:
                 return self.literal
             return (
-                f"{self.prefix}{self.operator}{self.predicate}"
+                f"{self.prefix}{self.operator}{self.delimiter}{self.predicate}"
                 f"{self.varname}{self.suffix}"
             )
 
@@ -119,6 +183,7 @@ class command:
 
             fields = {
                 "operator": self.operator,
+                "delimiter": self.delimiter,
                 "lookup": self.lookup,
                 "key": self.key if self.key != self.lookup else "",
                 "prefix": self.prefix,
@@ -144,8 +209,12 @@ class command:
             raise ValueError(f"Invalid predicate: {self.predicate!r}")
 
         def bind(self, namespace, dereference=str):
+            return list(chain.from_iterable(self._bind_items(namespace, dereference)))
+
+        def _bind_items(self, namespace, dereference):
             if not self.varname:
-                return [self.literal]
+                yield (self.literal,)
+                return
             try:
                 value = namespace[self.lookup]
             except KeyError as exc:
@@ -154,19 +223,63 @@ class command:
                 ) from exc
 
             if not self.check_predicate(value):
-                return []
+                return
 
             p, s, k = self.prefix, self.suffix, self.key
             match self.operator:
                 case "":
-                    return [p + k + s]
+                    yield (p + k + s,)
                 case "$":
-                    return [p + dereference(value) + s]
+                    yield (p + dereference(value) + s,)
                 case "*":
-                    return [p + dereference(v) + s for v in value]
+                    for item in value:
+                        yield (p + dereference(item) + s,)
                 case "&":
-                    return [p + k, dereference(value) + s]
+                    yield self._bind_pair(k, value, dereference)
                 case "**":
-                    return [arg for key, val in value.items()
-                            for arg in (p + key, dereference(val) + s)]
-            raise ValueError(f"Invalid operator: {self.operator!r}")
+                    for key, item in value.items():
+                        yield self._bind_pair(key, item, dereference)
+                case _:
+                    raise ValueError(f"Invalid operator: {self.operator!r}")
+
+        def _bind_pair(self, key, value, dereference):
+            name = self.prefix + key
+            argument = dereference(value) + self.suffix
+            if self.delimiter:
+                return (name + self.delimiter + argument,)
+            return (name, argument)
+
+    @dataclass(frozen=True)
+    class Group:
+        prefix: tuple["command.Token", ...]
+        expansion: "command.Token"
+        suffix: tuple["command.Token", ...]
+
+        @classmethod
+        def from_tokens(cls, tokens):
+            expansions = [index for index, token in enumerate(tokens) if token.varname]
+            if len(expansions) != 1:
+                raise ValueError("A map group must contain exactly one expansion.")
+            index, = expansions
+            return cls(
+                tuple(tokens[:index]),
+                tokens[index],
+                tuple(tokens[index + 1:]),
+            )
+
+        def bind(self, namespace, dereference=str):
+            prefix = tuple(token.literal for token in self.prefix)
+            suffix = tuple(token.literal for token in self.suffix)
+            return [
+                arg
+                for item in self.expansion._bind_items(namespace, dereference)
+                for arg in (*prefix, *item, *suffix)
+            ]
+
+        def __str__(self):
+            words = (
+                *(shlex.quote(token.literal) for token in self.prefix),
+                str(self.expansion),
+                *(shlex.quote(token.literal) for token in self.suffix),
+            )
+            return f"({' '.join(words)})"

@@ -150,6 +150,101 @@ class TestCommand(unittest.TestCase):
             cmd.shell(namespace), "program --example 'a 1' 'b 2' 'c 3'"
         )
 
+    def test_map_group_repeats_the_flag_for_each_value(self):
+        cmd = command.compile("program (--foo *args)")
+
+        self.assertEqual(cmd.variables, {"args"})
+        self.assertEqual(
+            cmd.argv({"args": [1, 2, 3]}),
+            ["program", "--foo", "1", "--foo", "2", "--foo", "3"],
+        )
+        self.assertEqual(cmd.argv({"args": []}), ["program"])
+
+    def test_map_group_with_parenthesized_name_and_suffix(self):
+        cmd = command.compile("program (--include *(my-lookup).txt --end)")
+
+        group = cmd.sequence[1]
+        self.assertEqual(group.prefix, (command.Token.from_token("--include"),))
+        self.assertEqual(group.suffix, (command.Token.from_token("--end"),))
+        self.assertEqual(cmd.variables, {"my_lookup"})
+        self.assertEqual(str(cmd), "program (--include *(my-lookup).txt --end)")
+        self.assertEqual(
+            cmd.argv({"my_lookup": ["sample one", "sample two"]}),
+            [
+                "program", "--include", "sample one.txt", "--end",
+                "--include", "sample two.txt", "--end",
+            ],
+        )
+
+    def test_map_group_respects_quotes_and_escapes(self):
+        cmd = command.compile(
+            r"program '(hello world)' \(literal\) escaped\ (space) "
+            r"""'hello $name' (--foo *args "end \")\"")"""
+        )
+
+        self.assertEqual(
+            cmd.argv({"name": "Alice", "args": ["one value"]}),
+            ["program", "(hello world)", "(literal)", "escaped (space)", "hello Alice",
+             "--foo", "one value", 'end ")"'],
+        )
+
+    def test_map_group_predicate_governs_the_whole_group(self):
+        cmd = command.compile("program (-o $?output) (--??quiet --no-warnings)")
+
+        self.assertEqual(cmd.variables, {"output", "quiet"})
+        self.assertEqual(cmd.argv({"output": None, "quiet": False}), ["program"])
+        self.assertEqual(
+            cmd.argv({"output": "", "quiet": True}),
+            ["program", "-o", "", "--quiet", "--no-warnings"],
+        )
+
+    def test_named_expansion_delimiters(self):
+        for delimiter in "=:,/+":
+            with self.subTest(delimiter=delimiter):
+                cmd = command.compile(
+                    f"program --&{delimiter}?(file-name).txt **{delimiter}options"
+                )
+                self.assertEqual(
+                    cmd.argv({"file_name": "in file", "options": {"a": 1, "b": 2}}),
+                    ["program", f"--file-name{delimiter}in file.txt",
+                     f"a{delimiter}1", f"b{delimiter}2"],
+                )
+                self.assertEqual(
+                    cmd.argv({"file_name": None, "options": {}}), ["program"]
+                )
+
+    def test_map_group_with_joined_mapping(self):
+        cmd = command.compile("git (-c **=?config) status")
+
+        self.assertEqual(
+            cmd.argv({"config": {"core.editor": "code --wait", "color.ui": "always"}}),
+            ["git", "-c", "core.editor=code --wait", "-c", "color.ui=always", "status"],
+        )
+        for config in (None, {}):
+            with self.subTest(config=config):
+                self.assertEqual(cmd.argv({"config": config}), ["git", "status"])
+
+    def test_map_group_with_separate_mapping_pairs(self):
+        cmd = command.compile("program (--prefix **pairs --suffix)")
+
+        self.assertEqual(
+            cmd.argv({"pairs": {"a": 1, "b": 2}}),
+            ["program", "--prefix", "a", "1", "--suffix",
+             "--prefix", "b", "2", "--suffix"],
+        )
+
+    def test_invalid_map_groups(self):
+        for template, message in [
+            ("program (literal)", "exactly one expansion"),
+            ("program ($one *many)", "exactly one expansion"),
+            ("program ((--foo *args))", "Nested map groups"),
+            ("program (--foo *args", "Unclosed map group"),
+            ("program (--foo *args).txt", "argument boundary"),
+        ]:
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(ValueError, message):
+                    command.compile(template)
+
     def test_invalid_token(self):
         with self.assertRaisesRegex(ValueError, r"^Invalid token: 'evil\?!'$"):
             command.compile("bad statement evil?! foo")
@@ -159,14 +254,14 @@ class TestCommand(unittest.TestCase):
             docker run --??rm
                 --**options
                 --volume=*volumes
-                --env=*environment
+                (--env **=environment)
                 $image
                 python --version
         """)
         namespace = {
             "image": "python:3.12-slim",
             "volumes": ["/data/input:/input:ro", "/data/output:/output"],
-            "environment": ["THREADS=8", "PYTHONUNBUFFERED=1"],
+            "environment": {"THREADS": 8, "PYTHONUNBUFFERED": 1},
             "options": {"name": "analysis", "workdir": "/output"},
             "rm": True,
         }
@@ -184,8 +279,10 @@ class TestCommand(unittest.TestCase):
                 "/output",
                 "--volume=/data/input:/input:ro",
                 "--volume=/data/output:/output",
-                "--env=THREADS=8",
-                "--env=PYTHONUNBUFFERED=1",
+                "--env",
+                "THREADS=8",
+                "--env",
+                "PYTHONUNBUFFERED=1",
                 "python:3.12-slim",
                 "python",
                 "--version",

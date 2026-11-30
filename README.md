@@ -27,10 +27,10 @@ volumes = [
     "/data/input:/input:ro",
     "/data/output:/output",
 ]
-environment = [
-    "THREADS=8",
-    "PYTHONUNBUFFERED=1",
-]
+environment = {
+    "THREADS": 8,
+    "PYTHONUNBUFFERED": 1,
+}
 options = {
     "name": "analysis",
     "workdir": "/output",
@@ -54,7 +54,7 @@ docker run
     --??rm
     --**options
     --volume=*volumes
-    --env=*environment
+    (--env **=environment)
     --&platform
     $image
     python --version
@@ -70,7 +70,7 @@ argv = [
     *(["--rm"] if rm else []),
     *(arg for k, v in options.items() for arg in (f"--{k}", str(v))),
     *(f"--volume={v}" for v in volumes),
-    *(f"--env={e}" for e in environment),
+    *(arg for k, v in environment.items() for arg in ("--env", f"{k}={v}")),
     '--platform', platform,
     image,
     "python", "--version",
@@ -93,7 +93,7 @@ argv = [
     '--rm',
     '--name', 'analysis', '--workdir', '/output',
     '--volume=/data/input:/input:ro', '--volume=/data/output:/output',
-    '--env=THREADS=8', '--env=PYTHONUNBUFFERED=1',
+    '--env', 'THREADS=8', '--env', 'PYTHONUNBUFFERED=1',
     '--platform', 'linux/amd64',
     'python:3.12-slim', 
     'python', '--version'
@@ -109,13 +109,16 @@ argv = [
 `coccolith` follows three rules:
 
 1. Separate logical tokens by whitespace, respecting shell-style quoting and escaping.
+   Standalone unquoted parentheses enclose a [map group](#map-groups).
 2. Interpret each token as either a literal argument or an expansion of the form:
 
    ```
-   <prefix><operator><predicate><varname><suffix>
+   <prefix><operator><delimiter><predicate><varname><suffix>
    ```
 
-   The prefix, operator, predicate and suffix are optional, but an expansion must contain at least an operator or a predicate.
+   The prefix, operator, delimiter, predicate and suffix are optional.
+   An expansion must contain an operator or a predicate. Only `&` and `**`
+   accept a delimiter.
 
 3. Resolve the variable from the Python namespace, evaluate the predicate and expand the value according to the operator.
 
@@ -195,6 +198,20 @@ kwargs = {
 command.compile("fancy-tool --**kwargs").argv(locals())
 # ['fancy-tool', '--threads', '2', '--input', 'a.txt',
 #  '--output', 'result.bin', '--include', './lib']
+```
+
+### Delimiters for named expansions
+
+Place `=`, `:`, `,`, `/`, or `+` immediately after `&` or `**` to join
+each name-value pair into one argument. A predicate follows the delimiter,
+as in `--&=?threads`.
+
+```python
+threads = 8
+images = {"worker": "latest", "helper": "stable"}
+
+command.compile("program --&=threads --image=**:images").argv(locals())
+# ['program', '--threads=8', '--image=worker:latest', '--image=helper:stable']
 ```
 
 
@@ -293,6 +310,30 @@ This is particularly useful for bridging Python's `snake_case`
 and the `kebab-case` convention used by many command-line tools.
 
 
+## Map groups
+
+Wrap one expansion and its surrounding literal arguments in parentheses
+to bind them as a group. The surrounding tokens form the group's prefix
+and suffix, which add whole arguments around each expansion result.
+With `*` or `**`, the group emits its arguments once per item, in order.
+With a singular expansion, it emits them once when the predicate passes.
+
+| Template | Arguments with `args = [1, 2, 3]` |
+|---|---|
+| `--foo *args` | `["--foo", "1", "2", "3"]` |
+| `(--foo *args)` | `["--foo", "1", "--foo", "2", "--foo", "3"]` |
+| `--foo=*args` | `["--foo=1", "--foo=2", "--foo=3"]` |
+
+A failed predicate or an empty collection emits zero arguments for the
+whole group. For example, `(-o $?output)` emits both `-o` and the output
+path when `output` has a value. In `(--include *(sample-paths).txt)`,
+the inner parentheses delimit the variable name and `.txt` applies to
+each value.
+
+Groups begin and end at argument boundaries. Quote or escape parentheses
+to pass them literally.
+
+
 ## Prepared commands
 
 Commands can be compiled independently of their execution.
@@ -323,8 +364,9 @@ cmd.argv(namespace)
 #  '-o', 'sample.sorted.bam', 'sample.bam']
 ```
 
-A compiled command exposes its parsed `command.Token` objects through
-`cmd.sequence` and its variable dependencies through `cmd.variables`.
+A compiled command exposes its parsed `command.Token` and `command.Group`
+objects through `cmd.sequence` and its variable dependencies through
+`cmd.variables`.
 
 ```python
 cmd.variables
@@ -439,9 +481,9 @@ It does not provide:
 - Pipes or redirection.
 - Globbing, environment, or home directory expansion.
 - Arbitrary expressions
-- Loops or control flow within templates.
+- General-purpose loops or control flow within templates.
 - Recursive expansion.
-- Multiple variable references within a single template token.
+- Multiple expansions within a single token or map group.
 
 Shell-style quoting and escaping are used for tokenization only.
 Quoting does not suppress `coccolith` expansion.
