@@ -325,8 +325,15 @@ class command:
         groups: tuple["command.Group", ...]
 
         def __post_init__(self):
-            if any(group.expansion is None for group in self.groups[:-1]):
-                raise ValueError("Only the final alternative may be literal-only.")
+            for group in self.groups[:-1]:
+                expansion = group.expansion
+                if expansion is None or (
+                    expansion.operator in ("$", "&") and not expansion.predicate
+                ):
+                    raise ValueError(
+                        "Only the final alternative may always emit arguments. "
+                        f"{group} makes later branches unreachable."
+                    )
 
         def bind(self, namespace, dereference=str):
             for group in self.groups:

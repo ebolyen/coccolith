@@ -378,7 +378,10 @@ class TestCommand(unittest.TestCase):
     def test_invalid_group_alternatives(self):
         for template, message in [
             ("program (default):($value)", "Only the final alternative"),
-            ("program ($value):(default):($other)", "Only the final alternative"),
+            ("program ($?value):(default):($other)", "Only the final alternative"),
+            ("program (-o $output):(--skip-output)", "Only the final alternative"),
+            ("program (--&output):(default)", "Only the final alternative"),
+            ("program ($?value):(--&=output):(default)", "Only the final alternative"),
             ("program ($value):()", "at least one token"),
             ("program ($value):($one $two)", "at most one expansion"),
             ("program ($value): ($other)", "argument boundary"),
@@ -387,6 +390,22 @@ class TestCommand(unittest.TestCase):
             with self.subTest(template=template):
                 with self.assertRaisesRegex(ValueError, message):
                     command.compile(template)
+
+    def test_group_alternatives_allow_unconditional_plural_expansions(self):
+        cmd = command.compile("program (*args):(**=,options):(--&=threads)")
+
+        self.assertEqual(
+            cmd.argv({"args": ["provided"], "options": {}, "threads": 8}),
+            ["program", "provided"],
+        )
+        self.assertEqual(
+            cmd.argv({"args": [], "options": {"mode": "dev", "verbose": 1}, "threads": 8}),
+            ["program", "mode=dev,verbose=1"],
+        )
+        self.assertEqual(
+            cmd.argv({"args": [], "options": {}, "threads": 8}),
+            ["program", "--threads=8"],
+        )
 
     def test_invalid_token(self):
         with self.assertRaisesRegex(ValueError, r"^Invalid token: 'evil\?!'$"):

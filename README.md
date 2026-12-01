@@ -376,8 +376,10 @@ output_command.argv({"output": None})
 # ['program', '--skip-output']
 ```
 
-Only the last group in a chain may be literal-only, so it can serve as
-a default. Every group must contain at least one token.
+Every group must contain at least one token. Each branch before the last
+must be able to emit zero arguments. Literal-only groups and `$` or `&`
+expansions without a predicate always emit arguments on successful
+binding, so they can only appear as the final alternative.
 
 Coccolith compiles every branch up front and resolves every referenced
 variable before binding, including names in later branches. During
