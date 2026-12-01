@@ -27,11 +27,11 @@ volumes = [
     "/data/input:/input:ro",
     "/data/output:/output",
 ]
-environment = {
-    "THREADS": 8,
-    "PYTHONUNBUFFERED": 1,
-}
-options = {
+environment = [
+    "THREADS=8",
+    "PYTHONUNBUFFERED=1",
+]
+opts = {
     "name": "analysis",
     "workdir": "/output",
 }
@@ -52,12 +52,12 @@ rm = True
 argv = command.compile("""
 docker run
     --??rm
-    --**options
+    --**opts
     --volume=*volumes
-    (--env **=environment)
+    --env=*environment
     --&platform
     $image
-    python --version
+    'python --version'
 """).argv(locals())
 ```
 
@@ -68,9 +68,9 @@ docker run
 argv = [
     "docker", "run",
     *(["--rm"] if rm else []),
-    *(arg for k, v in options.items() for arg in (f"--{k}", str(v))),
+    *(a for k, v in opts.items() for a in (f"--{k}", v)),
     *(f"--volume={v}" for v in volumes),
-    *(arg for k, v in environment.items() for arg in ("--env", f"{k}={v}")),
+    *(f"--env={e}" for e in environment),
     '--platform', platform,
     image,
     "python", "--version",
@@ -93,7 +93,7 @@ argv = [
     '--rm',
     '--name', 'analysis', '--workdir', '/output',
     '--volume=/data/input:/input:ro', '--volume=/data/output:/output',
-    '--env', 'THREADS=8', '--env', 'PYTHONUNBUFFERED=1',
+    '--env=THREADS=8', '--env=PYTHONUNBUFFERED=1',
     '--platform', 'linux/amd64',
     'python:3.12-slim', 
     'python', '--version'
@@ -106,18 +106,21 @@ argv = [
 
 # How it works
 
-`coccolith` follows three rules:
+The goal is to generate a list of Python strings from a template. So we allow each token (which should look roughly like a command line option or argument) to emit zero or more strings in the final list. We call this step "expansion" and each expansion is handled by an operator taking the form of a shell-character you would have to escape anyway: `$`, `&`, `*`, `**` (with predicates: `?` and `!`).
 
+From this we can state that we intend to "expand" the token from our namespace and "map" any prefixes and suffixes across the expansion. That is to say, string concatenation maps over as many entries as are connected.
+
+The steps are:
 1. Separate logical tokens by whitespace, respecting shell-style quoting and escaping.
-   Standalone unquoted parentheses enclose a [map group](#map-groups).
+   (There is an exception to permit [map groups](#map-groups).)
 2. Interpret each token as either a literal argument or an expansion of the form:
 
    ```
-   <prefix><operator><delimiter><predicate><varname><suffix>
+   <prefix><operator [delimiter]><predicate><varname><suffix>
    ```
 
    The prefix, operator, delimiter, predicate and suffix are optional.
-   An expansion must contain an operator or a predicate. Only `&` and `**`
+   An expansion must contain an operator or a predicate. Only named expansions like `&` and `**`
    accept a delimiter.
 
 3. Resolve the variable from the Python namespace, evaluate the predicate and expand the value according to the operator.
@@ -148,10 +151,9 @@ There are only 4 operators in `coccolith`:
 | **Positional** | `$`          | `*`        |
 | **Named**      | `&`          | `**`       |
 
-### `$` — Scalar
+### `$` — Inline
 
-Produce a single argument from a Python value. Use `--threads=$threads`
-to put the option and its value in one argument.
+Produce a single argument from a Python value.
 
 ```python
 input = "my_dir"
@@ -161,7 +163,7 @@ command.compile("rsync $input/ $output/").argv(locals())
 # ['rsync', 'my_dir/', 'backup/']
 ```
 
-### `&` — Binding
+### `&` — Named
 
 Produce two arguments, one for the name and one for the value.
 
@@ -272,7 +274,7 @@ Values such as `0`, `False`, and `""` are preserved by
 |-----------|---------------|---------|--------|--------|
 | String    | `<literal>`   | `?`     | `??`   | `?!`   |
 | Scalar    | `$`           | `$?`    | `$??`  | `$?!`  |
-| Binding   | `&`           | `&?`    | `&??`  | `&?!`  |
+| Named     | `&`           | `&?`    | `&??`  | `&?!`  |
 | Sequence  | `*`           | `*?`    | `*??`  | `*?!`  |
 | Mapping   | `**`          | `**?`   | `**??` | `**?!` |
 
@@ -318,20 +320,37 @@ and suffix, which add whole arguments around each expansion result.
 With `*` or `**`, the group emits its arguments once per item, in order.
 With a singular expansion, it emits them once when the predicate passes.
 
-| Template | Arguments with `args = [1, 2, 3]` |
-|---|---|
-| `--foo *args` | `["--foo", "1", "2", "3"]` |
-| `(--foo *args)` | `["--foo", "1", "--foo", "2", "--foo", "3"]` |
-| `--foo=*args` | `["--foo=1", "--foo=2", "--foo=3"]` |
+| Template | Arguments with `foo = [1, 2, 3]` | `foo = []`
+|---|---|---|
+| `--foo *foo` | `["--foo", "1", "2", "3"]` | `["--foo"]`
+| `--??foo *foo` | `["--foo", "1", "2", "3"]` | `[]`
+| `--foo=*foo` | `["--foo=1", "--foo=2", "--foo=3"]` | `[]`
+| `(--foo *foo)` | `["--foo", "1", "--foo", "2", "--foo", "3"]` | `[]`
+
+While in many cases these can be synonymous to a modern command line parser, there are many command line parsers in the world so the distinction occasionally matters a great deal.
 
 A failed predicate or an empty collection emits zero arguments for the
-whole group. For example, `(-o $?output)` emits both `-o` and the output
+whole group.
+
+For example, `(-o $?output)` emits both `-o` and the output
 path when `output` has a value. In `(--include *(sample-paths).txt)`,
 the inner parentheses delimit the variable name and `.txt` applies to
 each value.
 
-Groups begin and end at argument boundaries. Quote or escape parentheses
-to pass them literally.
+## Escape hatch
+
+If needed `*args` can always be used to interpolate an arbitrary raw argument vector without templating prefixes and suffixes (but you may as well skip the template entirely as it no longer communicates useful structure).
+
+```python
+args = ['--foo', '1', '1$1', 'replace=', 'x+1']
+command.compile("""
+    odd-program *args
+""").argv(locals())
+
+# ['odd-program', '--foo', '1', '1$1', 'replace=', 'x+1']
+```
+
+
 
 
 ## Prepared commands
@@ -467,9 +486,7 @@ Dereferencing is applied to individual values after predicate
 evaluation and collection unpacking, but before prefix and suffix
 composition.
 
-The dereference function does not need to know anything about
-the template language.
-
+The dereference function will not receive any contextual information. Its API should match `str()`.
 
 ## Limitations
 
@@ -501,4 +518,4 @@ command.compile("grep -E $pattern $file").argv(
 Where more complicated argument construction is required,
 Python itself is generally the most convenient solution.
 
-And, of course, `subprocess.run()` still exists.
+And, of course, `subprocess.run()` via a custom list can always be used.
