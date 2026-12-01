@@ -116,12 +116,12 @@ The steps are:
 2. Interpret each token as either a literal argument or an expansion of the form:
 
    ```
-   <prefix><operator [delimiter]><predicate><varname><suffix>
+   <prefix><operator [delimiters]><predicate><varname><suffix>
    ```
 
-   The prefix, operator, delimiter, predicate and suffix are optional.
-   An expansion must contain an operator or a predicate. Only named expansions like `&` and `**`
-   accept a delimiter.
+   The prefix, operator, delimiters, predicate and suffix are optional.
+   An expansion must contain an operator or a predicate. The operator
+   determines how many [delimiters](#delimiters) it accepts.
 
 3. Resolve the variable from the Python namespace, evaluate the predicate and expand the value according to the operator.
 
@@ -202,11 +202,19 @@ command.compile("fancy-tool --**kwargs").argv(locals())
 #  '--output', 'result.bin', '--include', './lib']
 ```
 
-### Delimiters for named expansions
+### Delimiters
 
-Place `=`, `:`, `,`, `/`, or `+` immediately after `&` or `**` to join
-each name-value pair into one argument. A predicate follows the delimiter,
-as in `--&=?threads`.
+Place delimiters from `=`, `:`, `,`, `/`, and `+` immediately after the
+operator and before the predicate, as in `--&=?threads`. Each delimiter
+joins the innermost part of the expansion after applying the prefix and
+suffix.
+
+| Operator | Maximum delimiters | What they join |
+|---|---|---|
+| `$` | 0 | |
+| `*` | 1 | All values into one argument |
+| `&` | 1 | The name and value into one argument |
+| `**` | 2 | The first joins each pair. The second joins the resulting arguments. |
 
 ```python
 threads = 8
@@ -215,6 +223,17 @@ images = {"worker": "latest", "helper": "stable"}
 command.compile("program --&=threads --image=**:images").argv(locals())
 # ['program', '--threads=8', '--image=worker:latest', '--image=helper:stable']
 ```
+
+```python
+dirs = ["src", "tests"]
+config = {"a": 1, "b": 2}
+
+command.compile("program (--search-path ./*:dirs) (--set **=,config)").argv(locals())
+# ['program', '--search-path', './src:./tests', '--set', 'a=1,b=2']
+```
+
+Joining an empty collection emits zero arguments. A collection containing
+one empty string joins to one empty argument.
 
 
 ## Predicates
@@ -317,8 +336,10 @@ and the `kebab-case` convention used by many command-line tools.
 Wrap one expansion and its surrounding literal arguments in parentheses
 to bind them as a group. The surrounding tokens form the group's prefix
 and suffix, which add whole arguments around each expansion result.
-With `*` or `**`, the group emits its arguments once per item, in order.
-With a singular expansion, it emits them once when the predicate passes.
+Groups wrap the results after any delimiter joins. With `*` or `**`, the
+group normally emits its arguments once per item, in order. A join that
+reduces the entire collection to one argument makes the group emit once.
+With a singular expansion, the group emits once when the predicate passes.
 
 | Template | Arguments with `foo = [1, 2, 3]` | `foo = []`
 |---|---|---|

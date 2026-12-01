@@ -213,6 +213,48 @@ class TestCommand(unittest.TestCase):
                     cmd.argv({"file_name": None, "options": {}}), ["program"]
                 )
 
+    def test_sequence_delimiter_joins_values_after_affixes(self):
+        cmd = command.compile("program (--search-path ./*:?dirs.txt)")
+
+        self.assertEqual(
+            cmd.argv({"dirs": iter(["src", "test fixtures"])}),
+            ["program", "--search-path", "./src.txt:./test fixtures.txt"],
+        )
+        self.assertEqual(cmd.argv({"dirs": None}), ["program"])
+
+    def test_delimiter_distinguishes_empty_items_from_no_items(self):
+        cmd = command.compile("program (--values *,values --end)")
+
+        self.assertEqual(cmd.argv({"values": []}), ["program"])
+        self.assertEqual(cmd.argv({"values": [""]}), ["program", "--values", "", "--end"])
+        self.assertEqual(cmd.argv({"values": ["", ""]}), ["program", "--values", ",", "--end"])
+
+    def test_mapping_delimiters_join_pairs_then_entries(self):
+        cmd = command.compile("program (--set opt-**=,?config.txt --end)")
+
+        self.assertEqual(cmd.variables, {"config"})
+        self.assertEqual(str(cmd), "program (--set opt-**=,?config.txt --end)")
+        self.assertEqual(
+            cmd.argv({"config": {"a": 1, "b": "two words"}}),
+            ["program", "--set", "opt-a=1.txt,opt-b=two words.txt", "--end"],
+        )
+        for config in (None, {}):
+            with self.subTest(config=config):
+                self.assertEqual(cmd.argv({"config": config}), ["program"])
+
+    def test_group_wraps_a_singular_binding_once(self):
+        cmd = command.compile("program (--set &foo) (--set &=foo)")
+
+        self.assertEqual(
+            cmd.argv({"foo": 8}), ["program", "--set", "foo", "8", "--set", "foo=8"]
+        )
+
+    def test_delimiters_cannot_exceed_operator_rank(self):
+        for token in ("$=value", "*,=values", "--&=,value", "**=,+options"):
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(ValueError, "Too many delimiters"):
+                    command.compile(f"program {token}")
+
     def test_map_group_with_joined_mapping(self):
         cmd = command.compile("git (-c **=?config) status")
 

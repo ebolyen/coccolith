@@ -141,10 +141,7 @@ class command:
         _COMPILER = re.compile(r"""
             (?P<prefix>[^&*$?!]*)
             (?=[&*$?])
-            (?:
-                (?P<named_operator>\*\*|&)(?P<delimiter>[=:,/+])?
-                | (?P<operator>[*$])
-            )?
+            (?:(?P<operator>\*\*|[&*$])(?P<delimiter>[=:,/+]*))?
             (?P<predicate>\?[?!]?)?
             (?P<varname>\([^\s()]+\)|[a-zA-Z_]\w*)
             (?P<suffix>[^&*$?!]*)
@@ -158,7 +155,9 @@ class command:
             if match is None:
                 raise ValueError(f"Invalid token: {token!r}")
             fields = match.groupdict(default="")
-            fields["operator"] = fields.pop("named_operator") or fields["operator"]
+            rank = {"*": 1, "&": 1, "**": 2}.get(fields["operator"], 0)
+            if len(fields["delimiter"]) > rank:
+                raise ValueError(f"Too many delimiters in token {token!r}")
             return cls(**fields)
 
         @property
@@ -212,6 +211,20 @@ class command:
             return list(chain.from_iterable(self._bind_items(namespace, dereference)))
 
         def _bind_items(self, namespace, dereference):
+            items = self._expand_items(namespace, dereference)
+            delimiter = self.delimiter
+            if delimiter and self.operator in ("&", "**"):
+                pair_delimiter, delimiter = delimiter[0], delimiter[1:]
+                items = ((pair_delimiter.join(item),) for item in items)
+
+            if delimiter:
+                arguments = list(chain.from_iterable(items))
+                if arguments:
+                    yield (delimiter.join(arguments),)
+            else:
+                yield from items
+
+        def _expand_items(self, namespace, dereference):
             if not self.varname:
                 yield (self.literal,)
                 return
@@ -243,11 +256,7 @@ class command:
                     raise ValueError(f"Invalid operator: {self.operator!r}")
 
         def _bind_pair(self, key, value, dereference):
-            name = self.prefix + key
-            argument = dereference(value) + self.suffix
-            if self.delimiter:
-                return (name + self.delimiter + argument,)
-            return (name, argument)
+            return (self.prefix + key, dereference(value) + self.suffix)
 
     @dataclass(frozen=True)
     class Group:
