@@ -57,7 +57,7 @@ docker run
     --env=*environment
     --&platform
     $image
-    'python --version'
+    python --version
 """).argv(locals())
 ```
 
