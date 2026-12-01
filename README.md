@@ -333,9 +333,10 @@ and the `kebab-case` convention used by many command-line tools.
 
 ## Map groups
 
-Wrap one expansion and its surrounding literal arguments in parentheses
-to bind them as a group. The surrounding tokens form the group's prefix
-and suffix, which add whole arguments around each expansion result.
+Wrap one or more tokens in parentheses to bind them as a group. A group
+may contain one expansion. The surrounding literal tokens form the group's
+prefix and suffix, which add whole arguments around each expansion result.
+A literal-only group emits its arguments once.
 Groups wrap the results after any delimiter joins. With `*` or `**`, the
 group normally emits its arguments once per item, in order. A join that
 reduces the entire collection to one argument makes the group emit once.
@@ -357,6 +358,31 @@ For example, `(-o $?output)` emits both `-o` and the output
 path when `output` has a value. In `(--include *(sample-paths).txt)`,
 the inner parentheses delimit the variable name and `.txt` applies to
 each value.
+
+### Group alternatives
+
+Join groups with `:` to try them in order. Place the colon directly
+between the closing and opening parentheses, as in `(...):(...)`.
+The first group to emit at least one argument supplies the whole result.
+If every group falls through, the chain emits zero arguments.
+
+```python
+output_command = command.compile("program (-o $?output):(--skip-output)")
+
+output_command.argv({"output": "results.tsv"})
+# ['program', '-o', 'results.tsv']
+
+output_command.argv({"output": None})
+# ['program', '--skip-output']
+```
+
+Only the last group in a chain may be literal-only, so it can serve as
+a default. Every group must contain at least one token.
+
+Coccolith compiles every branch up front and resolves every referenced
+variable before binding, including names in later branches. During
+binding, only branches reached evaluate predicates, dereference values,
+or expand collections.
 
 ## Escape hatch
 
@@ -404,9 +430,10 @@ cmd.argv(namespace)
 #  '-o', 'sample.sorted.bam', 'sample.bam']
 ```
 
-A compiled command exposes its parsed `command.Token` and `command.Group`
-objects through `cmd.sequence` and its variable dependencies through
-`cmd.variables`.
+A compiled command exposes its parsed `command.Token`, `command.Group`,
+and `command.Alternatives` objects through `cmd.sequence`. The
+`cmd.variables` property includes every referenced name, including
+those in every branch of an alternative chain.
 
 ```python
 cmd.variables
@@ -458,8 +485,8 @@ print(result.stdout, end="")
 # 4
 ```
 
-An undefined variable is an error, even when a predicate is used.
-An optional variable should be explicitly assigned `None`.
+Every referenced variable must resolve in the namespace, even when a
+predicate is used. An optional variable can be explicitly assigned `None`.
 
 For full control over subprocess options, pass `cmd.argv(namespace)`
 directly to `subprocess.run()`.

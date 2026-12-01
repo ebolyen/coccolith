@@ -275,13 +275,114 @@ class TestCommand(unittest.TestCase):
              "--prefix", "b", "2", "--suffix"],
         )
 
+    def test_group_alternatives_emit_the_first_complete_result(self):
+        template = (
+            "program (--include *?paths):(--manifest $?manifest):(--manifest default.tsv)"
+        )
+        cmd = command.compile(template)
+
+        self.assertEqual(cmd.variables, {"paths", "manifest"})
+        self.assertEqual(str(cmd), template)
+        self.assertEqual(
+            cmd.argv({"paths": ["part one", "part two"], "manifest": None}),
+            ["program", "--include", "part one", "--include", "part two"],
+        )
+        self.assertEqual(
+            cmd.argv({"paths": [], "manifest": "files.tsv"}),
+            ["program", "--manifest", "files.tsv"],
+        )
+        self.assertEqual(
+            cmd.argv({"paths": None, "manifest": None}),
+            ["program", "--manifest", "default.tsv"],
+        )
+
+    def test_group_alternatives_count_an_empty_string_as_an_argument(self):
+        cmd = command.compile("program ($?first):($?second)")
+        values = []
+
+        def dereference(value):
+            values.append(value)
+            return str(value)
+
+        self.assertEqual(
+            cmd.argv({"first": "", "second": "unused"}, dereference), ["program", ""]
+        )
+        self.assertEqual(values, [""])
+        self.assertEqual(cmd.argv({"first": None, "second": None}), ["program"])
+
+    def test_group_alternatives_require_all_variables_before_binding(self):
+        cmd = command.compile("program $header ($?first):($?second):(default)")
+
+        def dereference(value):
+            self.fail(f"Dereferenced {value!r} before resolving the namespace")
+
+        for first in ("would win", None):
+            with self.subTest(first=first):
+                with self.assertRaisesRegex(ValueError, "Undefined variable 'second'"):
+                    cmd.argv({"header": "label", "first": first}, dereference)
+
+    def test_argv_resolves_each_referenced_name_once(self):
+        cmd = command.compile("program $first ($?first):($?second)")
+        events = []
+
+        class Namespace(dict):
+            def __getitem__(self, name):
+                events.append(("lookup", name))
+                return super().__getitem__(name)
+
+            def __missing__(self, name):
+                if name == "second":
+                    return None
+                raise KeyError(name)
+
+        def dereference(value):
+            events.append(("dereference", value))
+            return str(value)
+
+        self.assertEqual(
+            cmd.argv(Namespace(first="value"), dereference), ["program", "value", "value"]
+        )
+        self.assertEqual(
+            events,
+            [("lookup", "first"), ("lookup", "second"),
+             ("dereference", "value"), ("dereference", "value")],
+        )
+
+    def test_group_alternatives_respect_join_delimiters_and_literal_colons(self):
+        cmd = command.compile(
+            "program (--path *:?dirs):(--path 'fallback:src') : ('literal ):( text')"
+        )
+
+        self.assertEqual(cmd.variables, {"dirs"})
+        self.assertEqual(
+            cmd.argv({"dirs": ["src", "tests"]}),
+            ["program", "--path", "src:tests", ":", "literal ):( text"],
+        )
+        self.assertEqual(
+            cmd.argv({"dirs": []}),
+            ["program", "--path", "fallback:src", ":", "literal ):( text"],
+        )
+
     def test_invalid_map_groups(self):
         for template, message in [
-            ("program (literal)", "exactly one expansion"),
-            ("program ($one *many)", "exactly one expansion"),
+            ("program ()", "at least one token"),
+            ("program ($one *many)", "at most one expansion"),
             ("program ((--foo *args))", "Nested map groups"),
             ("program (--foo *args", "Unclosed map group"),
             ("program (--foo *args).txt", "argument boundary"),
+        ]:
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(ValueError, message):
+                    command.compile(template)
+
+    def test_invalid_group_alternatives(self):
+        for template, message in [
+            ("program (default):($value)", "Only the final alternative"),
+            ("program ($value):(default):($other)", "Only the final alternative"),
+            ("program ($value):()", "at least one token"),
+            ("program ($value):($one $two)", "at most one expansion"),
+            ("program ($value): ($other)", "argument boundary"),
+            ("program ($value):($other", "Unclosed map group"),
         ]:
             with self.subTest(template=template):
                 with self.assertRaisesRegex(ValueError, message):
