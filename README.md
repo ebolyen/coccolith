@@ -177,6 +177,8 @@ command.compile("process --&input").argv(locals())
 ### `*` — Sequence
 
 Produce one argument for each element of an iterable.
+Passing a string directly to `*` raises `TypeError`. For a single string
+argument, use `$` or pass a one-item list.
 
 ```python
 args = ["file1.txt", "file2.txt", "directory1/"]

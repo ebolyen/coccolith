@@ -270,6 +270,11 @@ class command:
                 case "$":
                     yield (p + dereference(value) + s,)
                 case "*":
+                    if isinstance(value, str):
+                        raise TypeError(
+                            f"Sequence expansion {str(self)!r} received a string. "
+                            "Use $ for a single argument or wrap the string in a list."
+                        )
                     for item in value:
                         yield (p + dereference(item) + s,)
                 case "&":

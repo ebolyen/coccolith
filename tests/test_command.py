@@ -150,6 +150,17 @@ class TestCommand(unittest.TestCase):
             cmd.shell(namespace), "program --example 'a 1' 'b 2' 'c 3'"
         )
 
+    def test_sequence_expansion_rejects_a_single_string(self):
+        cmd = command.compile("program *args")
+
+        for value in ("--verbose", ""):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    TypeError, r"Sequence expansion '\*args' received a string"
+                ):
+                    cmd.argv({"args": value})
+                self.assertEqual(cmd.argv({"args": [value]}), ["program", value])
+
     def test_map_group_repeats_the_flag_for_each_value(self):
         cmd = command.compile("program (--foo *args)")
 
